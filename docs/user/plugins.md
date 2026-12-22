@@ -81,8 +81,9 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 - **核心能力**：实时取景同步监看 + 17³/33³ 高精度机内直出 JPEG（24MP 约 `450 ms/张`），支持强度调节（0–100%）、照片风格自动匹配、EXIF 写入与复古石英日期水印。
 - **放入滤镜**：直接把 `.S5L`、`.VLT` 或 `.CUB`（exFAT 支持 `.CUBE`）文件放进 SD 卡 `LUT\` 目录即可，无需手写清单。也可用电脑端工具预烘焙获得更快切档体验：
   ```bash
-  python3 tools/bake_s5l.py --in my_film.cube --out /path/to/sd/LUT/FILM01.S5L --title "Kodak 2383"
+  python3 tools/bake_s5l.py --input my_film.cube --out /path/to/sd/LUT/FILM01.S5L --title "Kodak 2383"
   ```
+  DaVinci Resolve 等软件导出的 `.cube` 若带 1D 前置曲线（`LUT_1D_SIZE`）或 `LUT_1D_INPUT_RANGE` / `LUT_3D_INPUT_RANGE`，请先用 `bake_s5l.py` 预烘焙：电脑端会先套 1D 曲线再套 3D 表；机内直接读取 `.CUB` / `.CUBE` 时目前会跳过 1D 前置曲线。
 - **按照片风格自动匹配**：在菜单将「生效格调」设为 **匹配当前格调** 后，切换机内照片风格（如 V-Log / 标准 / 自然）时，选择器会自动筛选并应用对应格调的 LUT。
 - **取景快捷切换**：可在「全局设置 → 按键映射」中为 LUT 选择器绑定自定义实体键，拍摄界面一键呼出悬浮列表切换 LUT 与强度。
 - **Bayer 防断层（自动适配 V-Log）**：菜单「LUT → Bayer防断层」保持简洁的 **`开启`**（默认）/ **`关闭`** 两档；开启时升级为 4×4 有序抖动 + 独立 2D 色度网格，并按当前照片风格自动调整强度——普通风格采用标准幅度（`±0.625 LSB`，兼顾纯净度与色准），切换到 **V-Log** 时自动增强至宽幅抖动（`±1.50 LSB`），以抚平 V-Log 陡峭曲线下天空、纯色墙面或柔焦背景的 8-bit 断层。
