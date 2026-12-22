@@ -179,15 +179,66 @@ def truncate_utf8(text: str, max_bytes: int = 23) -> bytes:
     return bytes(out)
 
 
+# Composite grid used when a .CUBE carries a 1D table (Resolve shaper or a pure 1D LUT):
+# the shaper is usually strongly non-linear (log/gamma), so the composite "3D(shaper(rgb))"
+# is re-sampled on a dense grid before the 17^3 / 33^3 Direct-YCbCr bake.
+CUBE_COMPOSITE_GRID = 65
+
+
+def _parse_cube_range(parts: list[str], keyword: str, path: Path) -> tuple[float, float]:
+    """Parse a Resolve-style `LUT_xD_INPUT_RANGE <min> <max>` line."""
+    if len(parts) < 3:
+        raise ValueError(f"{path}: {keyword} needs <min> <max>, got {' '.join(parts)!r}")
+    lo, hi = float(parts[1]), float(parts[2])
+    if not hi - lo > 1e-9:
+        raise ValueError(f"{path}: {keyword} max must be greater than min, got {lo} {hi}")
+    return lo, hi
+
+
+def _make_shaper(entries: list[tuple[float, float, float]],
+                 in_min: list[float], in_max: list[float]) -> Callable[[float, float, float], tuple[float, float, float]]:
+    """Per-channel linear 1D shaper (Resolve `LUT_1D_SIZE`), input normalized by its input range."""
+    n = len(entries)
+    last = n - 1
+    chans = [[e[c] for e in entries] for c in range(3)]
+    spans = [in_max[c] - in_min[c] for c in range(3)]
+
+    def one(c: int, v: float) -> float:
+        x = clamp01((v - in_min[c]) / spans[c]) * last
+        i = min(last - 1, int(x))
+        t = x - i
+        tbl = chans[c]
+        return tbl[i] + (tbl[i + 1] - tbl[i]) * t
+
+    def shaper(r: float, g: float, b: float) -> tuple[float, float, float]:
+        return one(0, r), one(1, g), one(2, b)
+
+    return shaper
+
+
 def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]], str]:
-    """Parse Adobe .CUBE (9/17/33/65, with optional LUT_1D_SIZE / DOMAIN_MIN / DOMAIN_MAX) or Panasonic .VLT (12-bit RGB, default 17^3)."""
+    """Parse Adobe / Resolve .CUBE or Panasonic .VLT (12-bit RGB, default 17^3) into an N^3 RGB grid.
+
+    .CUBE keywords handled:
+      LUT_3D_SIZE N            3D table (2..256)
+      LUT_1D_SIZE N            1D table; together with LUT_3D_SIZE it is a Resolve shaper,
+                               applied before the 3D table (1D rows come first in the file)
+      LUT_1D_INPUT_RANGE a b   Resolve input range of the 1D table
+      LUT_3D_INPUT_RANGE a b   Resolve input range of the 3D table
+      DOMAIN_MIN / DOMAIN_MAX  Adobe per-channel input domain (of the 1D or 3D table)
+    A 1D table is composed into a CUBE_COMPOSITE_GRID^3 grid; a 3D-only table with a
+    non-default input range is re-sampled on its own N^3 grid.
+    """
     text = path.read_text(encoding="utf-8", errors="ignore")
     title = path.stem[:20]
     lut_n = 17
-    lut_1d_skip = 0
+    has_3d_size = False
+    lut_1d_n = 0
     is_vlt = path.suffix.lower() == ".vlt"
-    dom_min = [0.0, 0.0, 0.0]
-    dom_max = [1.0, 1.0, 1.0]
+    dom_min: list[float] | None = None
+    dom_max: list[float] | None = None
+    range_1d: tuple[float, float] | None = None
+    range_3d: tuple[float, float] | None = None
     raw_triplets: list[tuple[float, float, float]] = []
 
     for raw_line in text.splitlines():
@@ -195,6 +246,8 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
         if not line or line.startswith("#"):
             continue
         upper = line.upper()
+        parts = line.split()
+        key = parts[0].upper()
         if upper.startswith("TITLE"):
             m = re.search(r'"([^"]+)"', line)
             if m:
@@ -203,44 +256,54 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
         if upper.startswith("VLT_"):
             is_vlt = True
             continue
-        if upper.startswith("LUT_1D_SIZE"):
-            parts = line.split()
-            if len(parts) >= 2:
-                lut_1d_skip = int(parts[1])
+        if key == "LUT_1D_INPUT_RANGE":
+            range_1d = _parse_cube_range(parts, key, path)
             continue
-        if upper.startswith("LUT_3D_SIZE") or upper.startswith("LUT_3D"):
-            parts = line.split()
-            if len(parts) >= 2:
-                lut_n = int(parts[-1])
+        if key == "LUT_3D_INPUT_RANGE":
+            range_3d = _parse_cube_range(parts, key, path)
             continue
-        if upper.startswith("DOMAIN_MIN"):
-            parts = line.split()
+        if key == "LUT_1D_SIZE":
+            if len(parts) < 2 or not parts[1].isdigit() or not 2 <= int(parts[1]) <= 65536:
+                raise ValueError(f"{path}: invalid LUT_1D_SIZE line {line!r} (expected 2..65536)")
+            lut_1d_n = int(parts[1])
+            continue
+        if key == "LUT_3D_SIZE" or (key == "LUT_3D" and len(parts) >= 2):
+            if not parts[-1].isdigit() or not 2 <= int(parts[-1]) <= 256:
+                raise ValueError(f"{path}: invalid {key} line {line!r} (expected 2..256)")
+            lut_n = int(parts[-1])
+            has_3d_size = True
+            continue
+        if key == "DOMAIN_MIN":
             if len(parts) >= 4:
                 dom_min = [float(parts[1]), float(parts[2]), float(parts[3])]
             continue
-        if upper.startswith("DOMAIN_MAX"):
-            parts = line.split()
+        if key == "DOMAIN_MAX":
             if len(parts) >= 4:
                 dom_max = [float(parts[1]), float(parts[2]), float(parts[3])]
             continue
         if line[0] not in "0123456789.-+":
             continue
-        if lut_1d_skip > 0:
-            lut_1d_skip -= 1
-            continue
-        parts = line.split()
         if len(parts) >= 3:
             raw_triplets.append((float(parts[0]), float(parts[1]), float(parts[2])))
 
-    expected = lut_n * lut_n * lut_n
+    # A file with only LUT_1D_SIZE is a pure 1D LUT; with both sizes it is a Resolve shaper + 3D.
+    has_1d = lut_1d_n > 0 and not is_vlt
+    has_3d = has_3d_size or not has_1d
+    n_1d = lut_1d_n if has_1d else 0
+    n_3d = lut_n * lut_n * lut_n if has_3d else 0
+    expected = n_1d + n_3d
     if len(raw_triplets) < expected:
-        raise ValueError(f"{path}: expected {expected} RGB triplets for {lut_n}^3, got {len(raw_triplets)}")
-    raw_triplets = raw_triplets[:expected]
+        what = " + ".join(
+            s for s in (f"{n_1d} 1D rows" if n_1d else "", f"{lut_n}^3 3D rows" if n_3d else "") if s
+        )
+        raise ValueError(f"{path}: expected {expected} RGB triplets ({what}), got {len(raw_triplets)}")
+    shaper_rows = raw_triplets[:n_1d]
+    raw_triplets = raw_triplets[n_1d:expected]
 
     # Two-pass scale detection: never switch mid-table on an occasional HDR > 1.0 float!
     # Treat as 12-bit integer .VLT (0..4095) only when header/extension says VLT or max value > 16.0
     # and values look integer-quantized.
-    if not is_vlt:
+    if not is_vlt and has_3d:
         max_v = max(max(t) for t in raw_triplets)
         if max_v > 16.0:
             sample = raw_triplets[::max(1, len(raw_triplets) // 64)]
@@ -252,23 +315,47 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
     else:
         triplets = [(clamp01(r), clamp01(g), clamp01(b)) for r, g, b in raw_triplets]
 
-    # If non-identity DOMAIN_MIN/DOMAIN_MAX was declared in .CUBE, remap input domain [0,1]^3 -> [dom_min, dom_max]
-    if dom_min != [0.0, 0.0, 0.0] or dom_max != [1.0, 1.0, 1.0]:
-        spans = [dom_max[i] - dom_min[i] for i in range(3)]
-        if all(s > 1e-6 for s in spans):
-            base_sampler = make_rgb_sampler(lut_n, triplets)
-            remapped: list[tuple[float, float, float]] = []
-            denom = float(max(1, lut_n - 1))
-            for bi in range(lut_n):
-                b_u = (bi / denom - dom_min[2]) / spans[2]
-                for gi in range(lut_n):
-                    g_u = (gi / denom - dom_min[1]) / spans[1]
-                    for ri in range(lut_n):
-                        r_u = (ri / denom - dom_min[0]) / spans[0]
-                        remapped.append(base_sampler(r_u, g_u, b_u))
-            triplets = remapped
+    # Input domains. Adobe DOMAIN_MIN/MAX belongs to the only table of an Adobe file, i.e. the 1D
+    # table of a pure 1D LUT and otherwise the 3D table. Resolve INPUT_RANGE keywords win.
+    unit_min, unit_max = [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+    dmin = dom_min if dom_min is not None else unit_min
+    dmax = dom_max if dom_max is not None else unit_max
+    if has_1d and not has_3d:
+        in1_min, in1_max = (dmin, dmax) if range_1d is None else ([range_1d[0]] * 3, [range_1d[1]] * 3)
+        in3_min, in3_max = unit_min, unit_max
+    else:
+        in1_min, in1_max = ([range_1d[0]] * 3, [range_1d[1]] * 3) if range_1d else (unit_min, unit_max)
+        in3_min, in3_max = (dmin, dmax) if range_3d is None else ([range_3d[0]] * 3, [range_3d[1]] * 3)
+    for lo, hi in ((in1_min, in1_max), (in3_min, in3_max)):
+        if not all(hi[c] - lo[c] > 1e-6 for c in range(3)):
+            raise ValueError(f"{path}: input domain max must be greater than min, got {lo} {hi}")
 
-    return lut_n, triplets, title
+    non_unit_3d = in3_min != unit_min or in3_max != unit_max
+    if not has_1d and not non_unit_3d:
+        return lut_n, triplets, title
+
+    shaper = _make_shaper(shaper_rows, in1_min, in1_max) if has_1d else None
+    base_sampler = make_rgb_sampler(lut_n, triplets) if has_3d else None
+    spans3 = [in3_max[c] - in3_min[c] for c in range(3)]
+    out_n = CUBE_COMPOSITE_GRID if has_1d else lut_n
+    denom = float(out_n - 1)
+    composed: list[tuple[float, float, float]] = []
+    for bi in range(out_n):
+        b_in = bi / denom
+        for gi in range(out_n):
+            g_in = gi / denom
+            for ri in range(out_n):
+                r, g, b = ri / denom, g_in, b_in
+                if shaper is not None:
+                    r, g, b = shaper(r, g, b)
+                if base_sampler is not None:
+                    r, g, b = base_sampler(
+                        (r - in3_min[0]) / spans3[0],
+                        (g - in3_min[1]) / spans3[1],
+                        (b - in3_min[2]) / spans3[2],
+                    )
+                composed.append((clamp01(r), clamp01(g), clamp01(b)))
+    return out_n, composed, title
 
 
 def make_rgb_sampler(lut_n: int, triplets: list[tuple[float, float, float]]) -> Callable[[float, float, float], tuple[float, float, float]]:
